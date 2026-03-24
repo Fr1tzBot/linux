@@ -35,12 +35,13 @@
 
 #define SPIHID_MAX_INPUT_REPORT_SIZE 0x800
 
-/* support only keyboard, trackpad and management dev for now */
-#define SPIHID_MAX_DEVICES 3
+/* support keyboard, trackpad, management and fingerprint sensor */
+#define SPIHID_MAX_DEVICES 4
 
 #define SPIHID_DEVICE_ID_MNGT 0x0
 #define SPIHID_DEVICE_ID_KBD 0x1
 #define SPIHID_DEVICE_ID_TP 0x2
+#define SPIHID_DEVICE_ID_FP   0x3
 #define SPIHID_DEVICE_ID_INFO 0xd0
 
 #define SPIHID_READ_PACKET 0x20
@@ -54,6 +55,8 @@
 
 static const u8 spi_hid_apple_booted[4] = { 0xa0, 0x80, 0x00, 0x00 };
 static const u8 spi_hid_apple_status_ok[4] = { 0xac, 0x27, 0x68, 0xd5 };
+
+static bool spihid_fp_driver_registered;
 
 struct spihid_interface {
 	struct hid_device *hid;
@@ -86,6 +89,7 @@ struct spihid_apple {
 	struct spihid_interface mngt;
 	struct spihid_interface kbd;
 	struct spihid_interface tp;
+	struct spihid_interface fp;
 
 	wait_queue_head_t wait;
 	struct mutex tx_lock; //< protects against concurrent SPI writes
@@ -279,6 +283,8 @@ static struct spihid_apple *spihid_get_data(struct spihid_interface *idev)
 		return container_of(idev, struct spihid_apple, kbd);
 	case SPIHID_DEVICE_ID_TP:
 		return container_of(idev, struct spihid_apple, tp);
+	case SPIHID_DEVICE_ID_FP:
+		return container_of(idev, struct spihid_apple, fp);
 	default:
 		return NULL;
 	}
@@ -398,6 +404,40 @@ static struct hid_ll_driver apple_hid_ll = {
 	.max_buffer_size = SPIHID_MAX_INPUT_REPORT_SIZE,
 };
 
+static int spihid_fp_hid_probe(struct hid_device *hdev,
+			       const struct hid_device_id *id) {
+	struct spihid_interface *iface = hdev->driver_data;
+	int ret;
+
+	if (!iface || iface->id != SPIHID_DEVICE_ID_FP) {
+		return -ENODEV;
+	}
+
+	ret = hid_parse(hdev);
+	if (ret) {
+		return ret;
+	}
+
+	return hid_hw_start(hdev, HID_CONNECT_HIDRAW);
+}
+
+static void spihid_fp_hid_remove(struct hid_device *hdev)
+{
+    hid_hw_stop(hdev);
+}
+
+static const struct hid_device_id spihid_fp_hid_id[] = {
+    { HID_DEVICE(BUS_SPI, HID_GROUP_GENERIC, 0x05ac, 0x0281) },
+    { }
+};
+
+static struct hid_driver spihid_fp_hid_driver = {
+    .name     = "spi-hid-apple-fp",
+    .id_table = spihid_fp_hid_id,
+    .probe    = spihid_fp_hid_probe,
+    .remove   = spihid_fp_hid_remove,
+};
+
 static struct spihid_interface *spihid_get_iface(struct spihid_apple *spihid,
 						 u32 iface)
 {
@@ -408,6 +448,8 @@ static struct spihid_interface *spihid_get_iface(struct spihid_apple *spihid,
 		return &spihid->kbd;
 	case SPIHID_DEVICE_ID_TP:
 		return &spihid->tp;
+	case SPIHID_DEVICE_ID_FP:
+		return &spihid->fp;
 	default:
 		return NULL;
 	}
@@ -451,7 +493,7 @@ static bool spihid_process_input_report(struct spihid_apple *spihid, u32 device,
 		if (hdr->unknown1 == 0xe0) {
 			return spihid_status_report(spihid, payload, len);
 		}
-	} else if (device < SPIHID_MAX_DEVICES) {
+	} else if (device <= SPIHID_DEVICE_ID_FP) {
 		struct spihid_interface *iface =
 			spihid_get_iface(spihid, device);
 		if (iface && iface->hid && iface->ready) {
@@ -495,19 +537,11 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 		num_devices = __le16_to_cpu(info->num_devices);
 
 		if (num_devices < SPIHID_MAX_DEVICES) {
-			dev_err(dev,
-				"Device info reports %u devices, expecting at least 3",
-				num_devices);
-			return false;
+			dev_warn(dev,
+				 "Device info reports %u devices, expected at least %u",
+				 num_devices, SPIHID_MAX_DEVICES);
 		}
-		spihid->num_devices = num_devices;
-
-		if (spihid->num_devices > SPIHID_MAX_DEVICES) {
-			dev_info(
-				dev,
-				"limiting the number of devices to mngt, kbd and mouse");
-			spihid->num_devices = SPIHID_MAX_DEVICES;
-		}
+		spihid->num_devices = min(num_devices, (u32)SPIHID_MAX_DEVICES);
 
 		spihid->vendor_id = __le16_to_cpu(info->vendor_id);
 		spihid->product_id = __le16_to_cpu(info->product_id);
@@ -951,6 +985,14 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 
 	iface->hid = hid;
 
+	//Manually start with hidraw only for FP sensor
+	if (device == SPIHID_DEVICE_ID_FP) {
+		ret = hid_parse(hid);
+		if (ret == 0) {
+			hid_hw_start(hid, HID_CONNECT_HIDRAW);
+		}
+	}
+
 	return 0;
 }
 
@@ -1003,10 +1045,11 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		devm_kmalloc(dev, SPIHID_MAX_INPUT_REPORT_SIZE, GFP_KERNEL);
 
 	spihid->kbd.hid_desc = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
-	spihid->tp.hid_desc = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
+	spihid->tp.hid_desc  = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
+	spihid->fp.hid_desc  = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
 
 	if (!spihid->report.buf || !spihid->kbd.hid_desc ||
-	    !spihid->tp.hid_desc)
+	    !spihid->tp.hid_desc || !spihid->fp.hid_desc)
 		return -ENOMEM;
 
 	init_waitqueue_head(&spihid->wait);
@@ -1057,16 +1100,34 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 			SPIHID_DEF_WAIT);
 	}
 
+	if (!spihid_fp_driver_registered) {
+		err = hid_register_driver(&spihid_fp_hid_driver);
+		if (err == 0) {
+			spihid_fp_driver_registered = true;
+		} else {
+			dev_err(dev, "failed to register FP HID driver: %d", err);
+			goto error;
+		}
+	}
+
 	/* request HID report descriptors */
 	for (i = 1; i < spihid->num_devices; i++) {
 		struct spihid_interface *iface = spihid_get_iface(spihid, i);
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request hid report desc 0x%02x", i);
+		iface->hid_desc_len = 0;
 		spihid_apple_request(spihid, 0xd0, 0x20, 0x10, i,
 				     SPIHID_DESC_MAX, NULL, 0);
 		wait_event_interruptible_timeout(
-			spihid->wait, iface->hid_desc_len, SPIHID_DEF_WAIT);
+			spihid->wait, iface->hid_desc_len,
+			i == SPIHID_DEVICE_ID_FP ? msecs_to_jiffies(3000)
+						 : SPIHID_DEF_WAIT);
+		if (iface->hid_desc_len)
+			dev_dbg(dev, "got hid desc for 0x%02x len=%u", i,
+				iface->hid_desc_len);
+		else
+			dev_warn(dev, "timeout waiting for hid desc 0x%02x", i);
 	}
 
 	return 0;
@@ -1081,6 +1142,7 @@ void spihid_apple_core_remove(struct spi_device *spi)
 
 	/* destroy input devices */
 
+	spihid_destroy_hid_device(&spihid->fp);
 	spihid_destroy_hid_device(&spihid->tp);
 	spihid_destroy_hid_device(&spihid->kbd);
 
