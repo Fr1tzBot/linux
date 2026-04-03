@@ -41,7 +41,7 @@
 #define SPIHID_DEVICE_ID_MNGT 0x0
 #define SPIHID_DEVICE_ID_KBD 0x1
 #define SPIHID_DEVICE_ID_TP 0x2
-#define SPIHID_DEVICE_ID_FP   0x3
+#define SPIHID_DEVICE_ID_HAP   0x3
 #define SPIHID_DEVICE_ID_INFO 0xd0
 
 #define SPIHID_READ_PACKET 0x20
@@ -56,7 +56,7 @@
 static const u8 spi_hid_apple_booted[4] = { 0xa0, 0x80, 0x00, 0x00 };
 static const u8 spi_hid_apple_status_ok[4] = { 0xac, 0x27, 0x68, 0xd5 };
 
-static bool spihid_fp_driver_registered;
+static bool spihid_hap_driver_registered;
 
 struct spihid_interface {
 	struct hid_device *hid;
@@ -89,7 +89,7 @@ struct spihid_apple {
 	struct spihid_interface mngt;
 	struct spihid_interface kbd;
 	struct spihid_interface tp;
-	struct spihid_interface fp;
+	struct spihid_interface hap;
 
 	wait_queue_head_t wait;
 	struct mutex tx_lock; //< protects against concurrent SPI writes
@@ -283,8 +283,8 @@ static struct spihid_apple *spihid_get_data(struct spihid_interface *idev)
 		return container_of(idev, struct spihid_apple, kbd);
 	case SPIHID_DEVICE_ID_TP:
 		return container_of(idev, struct spihid_apple, tp);
-	case SPIHID_DEVICE_ID_FP:
-		return container_of(idev, struct spihid_apple, fp);
+	case SPIHID_DEVICE_ID_HAP:
+		return container_of(idev, struct spihid_apple, hap);
 	default:
 		return NULL;
 	}
@@ -404,12 +404,12 @@ static struct hid_ll_driver apple_hid_ll = {
 	.max_buffer_size = SPIHID_MAX_INPUT_REPORT_SIZE,
 };
 
-static int spihid_fp_hid_probe(struct hid_device *hdev,
+static int spihid_hap_hid_probe(struct hid_device *hdev,
 			       const struct hid_device_id *id) {
 	struct spihid_interface *iface = hdev->driver_data;
 	int ret;
 
-	if (!iface || iface->id != SPIHID_DEVICE_ID_FP) {
+	if (!iface || iface->id != SPIHID_DEVICE_ID_HAP) {
 		return -ENODEV;
 	}
 
@@ -421,21 +421,21 @@ static int spihid_fp_hid_probe(struct hid_device *hdev,
 	return hid_hw_start(hdev, HID_CONNECT_HIDRAW);
 }
 
-static void spihid_fp_hid_remove(struct hid_device *hdev)
+static void spihid_hap_hid_remove(struct hid_device *hdev)
 {
     hid_hw_stop(hdev);
 }
 
-static const struct hid_device_id spihid_fp_hid_id[] = {
+static const struct hid_device_id spihid_hap_hid_id[] = {
     { HID_DEVICE(BUS_SPI, HID_GROUP_GENERIC, 0x05ac, 0x0281) },
     { }
 };
 
-static struct hid_driver spihid_fp_hid_driver = {
-    .name     = "spi-hid-apple-fp",
-    .id_table = spihid_fp_hid_id,
-    .probe    = spihid_fp_hid_probe,
-    .remove   = spihid_fp_hid_remove,
+static struct hid_driver spihid_hap_hid_driver = {
+    .name     = "spi-hid-apple-hap",
+    .id_table = spihid_hap_hid_id,
+    .probe    = spihid_hap_hid_probe,
+    .remove   = spihid_hap_hid_remove,
 };
 
 static struct spihid_interface *spihid_get_iface(struct spihid_apple *spihid,
@@ -448,8 +448,8 @@ static struct spihid_interface *spihid_get_iface(struct spihid_apple *spihid,
 		return &spihid->kbd;
 	case SPIHID_DEVICE_ID_TP:
 		return &spihid->tp;
-	case SPIHID_DEVICE_ID_FP:
-		return &spihid->fp;
+	case SPIHID_DEVICE_ID_HAP:
+		return &spihid->hap;
 	default:
 		return NULL;
 	}
@@ -493,7 +493,7 @@ static bool spihid_process_input_report(struct spihid_apple *spihid, u32 device,
 		if (hdr->unknown1 == 0xe0) {
 			return spihid_status_report(spihid, payload, len);
 		}
-	} else if (device <= SPIHID_DEVICE_ID_FP) {
+	} else if (device <= SPIHID_DEVICE_ID_HAP) {
 		struct spihid_interface *iface =
 			spihid_get_iface(spihid, device);
 		if (iface && iface->hid && iface->ready) {
@@ -985,8 +985,8 @@ static int spihid_register_hid_device(struct spihid_apple *spihid,
 
 	iface->hid = hid;
 
-	//Manually start with hidraw only for FP sensor
-	if (device == SPIHID_DEVICE_ID_FP) {
+	//Manually start with hidraw only for haptic actuator
+	if (device == SPIHID_DEVICE_ID_HAP) {
 		ret = hid_parse(hid);
 		if (ret == 0) {
 			hid_hw_start(hid, HID_CONNECT_HIDRAW);
@@ -1046,10 +1046,10 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 
 	spihid->kbd.hid_desc = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
 	spihid->tp.hid_desc  = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
-	spihid->fp.hid_desc  = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
+	spihid->hap.hid_desc  = devm_kmalloc(dev, SPIHID_DESC_MAX, GFP_KERNEL);
 
 	if (!spihid->report.buf || !spihid->kbd.hid_desc ||
-	    !spihid->tp.hid_desc || !spihid->fp.hid_desc)
+	    !spihid->tp.hid_desc || !spihid->hap.hid_desc)
 		return -ENOMEM;
 
 	init_waitqueue_head(&spihid->wait);
@@ -1100,12 +1100,12 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 			SPIHID_DEF_WAIT);
 	}
 
-	if (!spihid_fp_driver_registered) {
-		err = hid_register_driver(&spihid_fp_hid_driver);
+	if (!spihid_hap_driver_registered) {
+		err = hid_register_driver(&spihid_hap_hid_driver);
 		if (err == 0) {
-			spihid_fp_driver_registered = true;
+			spihid_hap_driver_registered = true;
 		} else {
-			dev_err(dev, "failed to register FP HID driver: %d", err);
+			dev_err(dev, "failed to register Haptic HID driver: %d", err);
 			goto error;
 		}
 	}
@@ -1121,7 +1121,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 				     SPIHID_DESC_MAX, NULL, 0);
 		wait_event_interruptible_timeout(
 			spihid->wait, iface->hid_desc_len,
-			i == SPIHID_DEVICE_ID_FP ? msecs_to_jiffies(3000)
+			i == SPIHID_DEVICE_ID_HAP ? msecs_to_jiffies(3000)
 						 : SPIHID_DEF_WAIT);
 		if (iface->hid_desc_len)
 			dev_dbg(dev, "got hid desc for 0x%02x len=%u", i,
@@ -1142,7 +1142,7 @@ void spihid_apple_core_remove(struct spi_device *spi)
 
 	/* destroy input devices */
 
-	spihid_destroy_hid_device(&spihid->fp);
+	spihid_destroy_hid_device(&spihid->hap);
 	spihid_destroy_hid_device(&spihid->tp);
 	spihid_destroy_hid_device(&spihid->kbd);
 
