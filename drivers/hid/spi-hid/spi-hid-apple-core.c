@@ -365,7 +365,7 @@ static int apple_ll_raw_request(struct hid_device *hdev,
 	case HID_REQ_SET_REPORT:
 		if (buf[0] != reportnum)
 			return -EINVAL;
-		if (reportnum != idev->id) {
+		if (idev->id != SPIHID_DEVICE_ID_HAP && reportnum != idev->id) {
 			dev_warn(&spihid->spidev->dev,
 				 "device:%u reportnum:"
 				 "%hhu mismatch",
